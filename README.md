@@ -17,6 +17,8 @@ This feature is proposed upstream in [zellij-org/zellij#4606](https://github.com
 | `tab-bar.wasm` | Standard tab bar with tabs displayed as ribbons |
 | `compact-bar.wasm` | Compact bar with mode indicator and tooltip support |
 
+Both plugins center the visible tabs as a group across the full bar. If the centered group would overlap the session information or status indicators, it shifts just far enough to fit between them.
+
 ## Installation
 
 **Both plugins require Zellij 0.46.0 or later.**

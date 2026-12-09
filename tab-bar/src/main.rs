@@ -143,8 +143,7 @@ impl ZellijPlugin for State {
         if self.tabs.is_empty() {
             return;
         }
-        let cols = cols.saturating_sub(1);
-        self.tab_mouse.set_width(cols);
+        self.tab_mouse.set_width(cols.saturating_sub(1));
         let mut all_tabs: Vec<LinePart> = vec![];
         let mut active_tab_index = 0;
         let mut is_alternate_tab = false;
@@ -220,3 +219,7 @@ impl ZellijPlugin for State {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../shared/tab_layout_tests.rs"]
+mod tab_layout_tests;

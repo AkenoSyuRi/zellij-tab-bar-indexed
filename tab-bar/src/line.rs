@@ -217,7 +217,7 @@ pub fn tab_line(
     session_name: Option<&str>,
     mut all_tabs: Vec<LinePart>,
     active_tab_index: usize,
-    cols: usize,
+    pane_cols: usize,
     palette: Styling,
     capabilities: PluginCapabilities,
     hide_session_name: bool,
@@ -226,6 +226,7 @@ pub fn tab_line(
     hide_swap_layout_indicator: bool,
     background: &PaletteColor,
 ) -> Vec<LinePart> {
+    let cols = pane_cols.saturating_sub(1);
     let mut tabs_after_active = all_tabs.split_off(active_tab_index);
     let mut tabs_before_active = all_tabs;
     let active_tab = if !tabs_after_active.is_empty() {
@@ -270,6 +271,19 @@ pub fn tab_line(
         palette,
         capabilities,
     );
+
+    let tabs_len = get_current_title_len(&tabs_to_render);
+    let free_space = cols.saturating_sub(non_tab_len + tabs_len);
+    let centered_start = pane_cols.saturating_sub(tabs_len) / 2;
+    let left_padding = centered_start.saturating_sub(prefix_len).min(free_space);
+    let padding_style = style!(*background, *background);
+    if left_padding > 0 {
+        prefix.push(LinePart {
+            part: padding_style.paint(" ".repeat(left_padding)).to_string(),
+            len: left_padding,
+            target: None,
+        });
+    }
     prefix.append(&mut tabs_to_render);
     prefix.append(&mut vec![LinePart {
         part: match background {
@@ -280,25 +294,13 @@ pub fn tab_line(
         target: None,
     }]);
 
-    if let Some(mut swap_layout_indicator) = swap_layout_indicator.take() {
-        let remaining_space = cols
-            .saturating_sub(prefix.iter().fold(0, |len, part| len + part.len))
-            .saturating_sub(swap_layout_indicator.len);
-        let mut padding = String::new();
-        let mut padding_len = 0;
-        for _ in 0..remaining_space {
-            padding.push_str(
-                &style!(
-                    palette.text_unselected.background,
-                    palette.text_unselected.background
-                )
-                .paint(" ")
-                .to_string(),
-            );
-            padding_len += 1;
+    if let Some(mut swap_layout_indicator) = swap_layout_indicator {
+        let right_padding = free_space - left_padding;
+        if right_padding > 0 {
+            let padding = padding_style.paint(" ".repeat(right_padding));
+            swap_layout_indicator.part = format!("{}{}", padding, swap_layout_indicator.part);
+            swap_layout_indicator.len += right_padding;
         }
-        swap_layout_indicator.part = format!("{}{}", padding, swap_layout_indicator.part);
-        swap_layout_indicator.len += padding_len;
         prefix.push(swap_layout_indicator);
     }
 

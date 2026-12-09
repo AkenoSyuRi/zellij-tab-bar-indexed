@@ -629,6 +629,10 @@ impl State {
     }
 }
 
+#[cfg(test)]
+#[path = "../../shared/tab_layout_tests.rs"]
+mod tab_layout_tests;
+
 fn bind_toggle_key_config(toggle_key: &str, client_id: ClientId) -> String {
     format!(
         r#"

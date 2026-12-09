@@ -384,6 +384,9 @@ impl RightSideElementsBuilder {
         if let Some(swap_status) = self.create_swap_layout_status(config, available_space) {
             elements.push(swap_status);
         }
+        if calculate_total_length(&elements) > available_space {
+            elements.clear();
+        }
 
         elements
     }
@@ -547,9 +550,23 @@ impl TabLineBuilder {
         let mut tabs_after = tabs_after_active;
         populator.populate_tabs(&mut tabs_before, &mut tabs_after, &mut tabs_to_render);
 
+        let tabs_len = calculate_total_length(&tabs_to_render);
+        let available_space = self.cols.saturating_sub(prefix_len + tabs_len);
+        let right_builder = RightSideElementsBuilder::new(self.palette, self.capabilities);
+        let mut right_elements = right_builder.build(&self.config, available_space);
+        let free_space = available_space - calculate_total_length(&right_elements);
+        let centered_start = self.cols.saturating_sub(tabs_len) / 2;
+        let left_padding = centered_start.saturating_sub(prefix_len).min(free_space);
+        if left_padding > 0 {
+            prefix.push(self.create_spacer(left_padding));
+        }
         prefix.append(&mut tabs_to_render);
 
-        self.add_right_side_elements(&mut prefix);
+        let right_padding = free_space - left_padding;
+        if right_padding > 0 && !right_elements.is_empty() {
+            prefix.push(self.create_spacer(right_padding));
+        }
+        prefix.append(&mut right_elements);
         prefix
     }
 
@@ -570,39 +587,10 @@ impl TabLineBuilder {
         (tabs_before_active, active_tab, tabs_after_active)
     }
 
-    fn add_right_side_elements(&self, prefix: &mut Vec<LinePart>) {
-        let current_len = calculate_total_length(prefix);
-
-        if current_len < self.cols {
-            let right_builder = RightSideElementsBuilder::new(self.palette, self.capabilities);
-            let available_space = self.cols.saturating_sub(current_len);
-            let mut right_elements = right_builder.build(&self.config, available_space);
-
-            let right_len = calculate_total_length(&right_elements);
-
-            if current_len + right_len <= self.cols {
-                let remaining_space = self
-                    .cols
-                    .saturating_sub(current_len)
-                    .saturating_sub(right_len);
-
-                if remaining_space > 0 {
-                    prefix.push(self.create_spacer(remaining_space));
-                }
-
-                prefix.append(&mut right_elements);
-            }
-        }
-    }
-
     fn create_spacer(&self, space: usize) -> LinePart {
         let bg = self.palette.text_unselected.background;
-        let buffer = (0..space)
-            .map(|_| style!(bg, bg).paint(" ").to_string())
-            .collect::<String>();
-
         LinePart {
-            part: buffer,
+            part: style!(bg, bg).paint(" ".repeat(space)).to_string(),
             len: space,
             target: None,
         }
