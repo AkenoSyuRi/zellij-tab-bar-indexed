@@ -6,7 +6,7 @@ mod tab_mouse;
 use std::cmp::{max, min};
 use std::collections::BTreeMap;
 
-use tab_mouse::{LinePart, TabMouse};
+use tab_mouse::{LinePart, TabMouse, TabTarget};
 use zellij_tile::prelude::*;
 
 use crate::line::tab_line;
@@ -63,6 +63,7 @@ impl ZellijPlugin for State {
     }
 
     fn update(&mut self, event: Event) -> bool {
+        let is_mouse_event = matches!(&event, Event::Mouse(_));
         let mut should_render = false;
         match event {
             Event::InitialKeybinds(keybinds) => {
@@ -104,7 +105,7 @@ impl ZellijPlugin for State {
                 Mouse::ScrollDown(_) => {
                     switch_tab_to(max(self.active_tab_idx.saturating_sub(1), 1) as u32);
                 },
-                event => self.tab_mouse.handle(event, &self.tab_line, &self.tabs),
+                event => should_render = self.tab_mouse.handle(event, &self.tab_line, &self.tabs),
             },
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
                 // Now that permission is granted, make pane non-selectable (normal tab-bar behavior)
@@ -132,6 +133,9 @@ impl ZellijPlugin for State {
             // get the tab update and then we definitely don't want to render
             should_render = false;
         }
+        if should_render && !is_mouse_event {
+            self.tab_mouse.cancel_drag();
+        }
         should_render
     }
 
@@ -139,21 +143,26 @@ impl ZellijPlugin for State {
         if self.tabs.is_empty() {
             return;
         }
+        let cols = cols.saturating_sub(1);
+        self.tab_mouse.set_width(cols);
         let mut all_tabs: Vec<LinePart> = vec![];
         let mut active_tab_index = 0;
         let mut is_alternate_tab = false;
-        for t in &mut self.tabs {
+        for (position, t) in self
+            .tab_mouse
+            .tabs_for_render(&self.tabs)
+            .into_iter()
+            .enumerate()
+        {
             let mut tabname = t.name.clone();
-            if t.active && self.mode_info.mode == InputMode::RenameTab {
-                if tabname.is_empty() {
+            if t.active {
+                if self.mode_info.mode == InputMode::RenameTab && tabname.is_empty() {
                     tabname = String::from("Enter name...");
                 }
-                active_tab_index = t.position;
-            } else if t.active {
-                active_tab_index = t.position;
+                active_tab_index = position;
             }
             let tab_index = if self.show_tab_indices {
-                Some(t.position + 1)
+                Some(position + 1)
             } else {
                 None
             };
@@ -166,24 +175,35 @@ impl ZellijPlugin for State {
                 tab_index,
             );
             is_alternate_tab = !is_alternate_tab;
-            all_tabs.push(tab);
+            all_tabs.push(LinePart {
+                target: Some(TabTarget::Tab {
+                    id: t.tab_id,
+                    position,
+                }),
+                ..tab
+            });
         }
 
         let background = self.mode_info.style.colors.text_unselected.background;
 
-        self.tab_line = tab_line(
-            self.mode_info.session_name.as_deref(),
-            all_tabs,
-            active_tab_index,
-            cols.saturating_sub(1),
-            self.mode_info.style.colors,
-            self.mode_info.capabilities,
-            self.mode_info.style.hide_session_name,
-            self.tabs.iter().find(|t| t.active),
-            &self.mode_info,
-            self.hide_swap_layout_indication,
-            &background,
-        );
+        if !self
+            .tab_mouse
+            .update_preview_line(&mut self.tab_line, &mut all_tabs)
+        {
+            self.tab_line = tab_line(
+                self.mode_info.session_name.as_deref(),
+                all_tabs,
+                active_tab_index,
+                cols,
+                self.mode_info.style.colors,
+                self.mode_info.capabilities,
+                self.mode_info.style.hide_session_name,
+                self.tabs.iter().find(|t| t.active),
+                &self.mode_info,
+                self.hide_swap_layout_indication,
+                &background,
+            );
+        }
 
         let output = self
             .tab_line

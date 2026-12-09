@@ -10,7 +10,7 @@ mod tooltip;
 use std::cmp::{max, min};
 use std::collections::BTreeMap;
 
-use tab_mouse::{LinePart, TabMouse};
+use tab_mouse::{LinePart, TabMouse, TabTarget};
 use zellij_tile::prelude::*;
 
 use crate::clipboard_utils::{system_clipboard_error, text_copied_hint};
@@ -82,8 +82,9 @@ impl ZellijPlugin for State {
 
     fn update(&mut self, event: Event) -> bool {
         self.is_first_run = false;
+        let is_mouse_event = matches!(&event, Event::Mouse(_));
 
-        match event {
+        let should_render = match event {
             Event::InitialKeybinds(keybinds) => {
                 self.cached_keybinds = keybinds;
                 if !self.cached_keybinds.is_empty() {
@@ -101,10 +102,7 @@ impl ZellijPlugin for State {
             },
             Event::TabUpdate(tabs) => self.handle_tab_update(tabs),
             Event::PaneUpdate(pane_manifest) => self.handle_pane_update(pane_manifest),
-            Event::Mouse(mouse_event) => {
-                self.handle_mouse_event(mouse_event);
-                false
-            },
+            Event::Mouse(mouse_event) => self.handle_mouse_event(mouse_event),
             Event::CopyToClipboard(copy_destination) => {
                 self.handle_clipboard_copy(copy_destination)
             },
@@ -124,7 +122,11 @@ impl ZellijPlugin for State {
                 false
             },
             _ => false,
+        };
+        if should_render && !is_mouse_event {
+            self.tab_mouse.cancel_drag();
         }
+        should_render
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
@@ -301,16 +303,17 @@ impl State {
         }
     }
 
-    fn handle_mouse_event(&mut self, mouse_event: Mouse) {
+    fn handle_mouse_event(&mut self, mouse_event: Mouse) -> bool {
         if self.is_tooltip {
-            return;
+            return false;
         }
 
         match mouse_event {
             Mouse::ScrollUp(_) => self.scroll_tab_up(),
             Mouse::ScrollDown(_) => self.scroll_tab_down(),
-            event => self.tab_mouse.handle(event, &self.tab_line, &self.tabs),
+            event => return self.tab_mouse.handle(event, &self.tab_line, &self.tabs),
         }
+        false
     }
 
     fn handle_clipboard_copy(&mut self, copy_destination: CopyDestination) -> bool {
@@ -501,8 +504,10 @@ impl State {
 
     fn render_tab_line(&mut self, cols: usize) {
         if let Some(copy_destination) = self.text_copy_destination {
+            self.tab_line.clear();
             self.render_clipboard_hint(copy_destination);
         } else if self.display_system_clipboard_failure {
+            self.tab_line.clear();
             self.render_clipboard_error();
         } else {
             self.render_tabs(cols);
@@ -535,15 +540,21 @@ impl State {
         if self.tabs.is_empty() {
             return;
         }
+        self.tab_mouse.set_width(cols);
 
-        let tab_data = self.prepare_tab_data();
-        self.tab_line = tab_line(
-            &self.mode_info,
-            tab_data,
-            cols,
-            self.toggle_tooltip_key.clone(),
-            self.tooltip_is_active,
-        );
+        let mut tab_data = self.prepare_tab_data();
+        if !self
+            .tab_mouse
+            .update_preview_line(&mut self.tab_line, &mut tab_data.tabs)
+        {
+            self.tab_line = tab_line(
+                &self.mode_info,
+                tab_data,
+                cols,
+                self.toggle_tooltip_key.clone(),
+                self.tooltip_is_active,
+            );
+        }
 
         let output = self
             .tab_line
@@ -560,11 +571,16 @@ impl State {
         let mut is_swap_layout_dirty = false;
         let mut is_alternate_tab = false;
 
-        for tab in &self.tabs {
+        for (position, tab) in self
+            .tab_mouse
+            .tabs_for_render(&self.tabs)
+            .into_iter()
+            .enumerate()
+        {
             let tab_name = self.get_tab_display_name(tab);
 
             if tab.active {
-                active_tab_index = tab.position;
+                active_tab_index = position;
                 if self.mode_info.mode != InputMode::RenameTab {
                     is_swap_layout_dirty = tab.is_swap_layout_dirty;
                     active_swap_layout_name = tab.active_swap_layout_name.clone();
@@ -572,7 +588,7 @@ impl State {
             }
 
             let tab_index = if self.show_tab_indices {
-                Some(tab.position + 1)
+                Some(position + 1)
             } else {
                 None
             };
@@ -587,7 +603,13 @@ impl State {
             );
 
             is_alternate_tab = !is_alternate_tab;
-            all_tabs.push(styled_tab);
+            all_tabs.push(LinePart {
+                target: Some(TabTarget::Tab {
+                    id: tab.tab_id,
+                    position,
+                }),
+                ..styled_tab
+            });
         }
 
         TabRenderData {

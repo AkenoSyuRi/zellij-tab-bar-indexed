@@ -1,4 +1,3 @@
-use crate::tab_mouse::TabTarget;
 use crate::{line::tab_separator, LinePart};
 use ansi_term::{ANSIString, ANSIStrings};
 use unicode_width::UnicodeWidthStr;
@@ -126,7 +125,7 @@ pub fn render_tab(
     LinePart {
         part: tab_styled_text,
         len: tab_text_len,
-        target: Some(TabTarget::Tab(tab.tab_id)),
+        target: None,
     }
 }
 

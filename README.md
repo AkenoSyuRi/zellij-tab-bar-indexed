@@ -42,7 +42,7 @@ Focus the permission prompt in the bar and press `y`. With the default keybindin
 
 ## Reordering Tabs
 
-Drag a visible tab onto another tab and release the left mouse button. The tab moves to the drop position and the numbered labels refresh. Click a tab to switch to it.
+Hold the left mouse button and drag until the tab shifts to its new position. Tab numbers update as you drag. Release over a tab to apply the order, or outside the tabs to cancel. Click a tab to switch to it, or right-click it to open Zellij's tab menu.
 
 ## Configuration
 
