@@ -1,3 +1,4 @@
+use crate::tab_mouse::TabTarget;
 use ansi_term::ANSIStrings;
 use unicode_width::UnicodeWidthStr;
 
@@ -138,7 +139,7 @@ fn left_more_message(
     LinePart {
         part: more_styled_text,
         len: more_text_len,
-        tab_index: Some(tab_index),
+        target: Some(TabTarget::Overflow(tab_index)),
     }
 }
 
@@ -172,7 +173,7 @@ fn right_more_message(
     LinePart {
         part: more_styled_text,
         len: more_text_len,
-        tab_index: Some(tab_index),
+        target: Some(TabTarget::Overflow(tab_index)),
     }
 }
 
@@ -186,7 +187,7 @@ fn tab_line_prefix(session_name: Option<&str>, palette: Styling, cols: usize) ->
     let mut parts = vec![LinePart {
         part: prefix_styled_text.to_string(),
         len: running_text_len,
-        tab_index: None,
+        target: None,
     }];
     if let Some(name) = session_name {
         let name_part = format!("({}) ", name);
@@ -197,7 +198,7 @@ fn tab_line_prefix(session_name: Option<&str>, palette: Styling, cols: usize) ->
             parts.push(LinePart {
                 part: name_part_styled_text.to_string(),
                 len: name_part_len,
-                tab_index: None,
+                target: None,
             })
         }
     }
@@ -276,7 +277,7 @@ pub fn tab_line(
             PaletteColor::EightBit(color) => format!("\u{1b}[48;5;{}m\u{1b}[0K", color),
         },
         len: 0,
-        tab_index: None,
+        target: None,
     }]);
 
     if let Some(mut swap_layout_indicator) = swap_layout_indicator.take() {
@@ -331,9 +332,9 @@ fn swap_layout_status(
 
 pub fn ribbon_as_line_part(text: &str, is_selected: bool, supports_arrow_fonts: bool) -> LinePart {
     let ribbon_text = if is_selected {
-        Text::new(text).selected()
+        Text::from(text).selected()
     } else {
-        Text::new(text)
+        Text::from(text)
     };
     let part = serialize_ribbon(&ribbon_text);
     let mut len = text.width() + 2;
@@ -343,7 +344,7 @@ pub fn ribbon_as_line_part(text: &str, is_selected: bool, supports_arrow_fonts: 
     LinePart {
         part,
         len,
-        tab_index: None,
+        target: None,
     }
 }
 
@@ -388,11 +389,11 @@ pub fn style_key_with_modifier(keyvec: &[KeyWithModifier], color_index: Option<u
     if no_common_modifier || key.len() == 1 {
         let key_string_text = format!(" {} ", key.join(key_separator));
         let text = if let Some(color_index) = color_index {
-            Text::new(&key_string_text)
+            Text::from(&key_string_text)
                 .color_range(color_index, ..)
                 .opaque()
         } else {
-            Text::new(&key_string_text).opaque()
+            Text::from(&key_string_text).opaque()
         };
         LinePart {
             part: serialize_text(&text),
@@ -403,7 +404,7 @@ pub fn style_key_with_modifier(keyvec: &[KeyWithModifier], color_index: Option<u
         let key_string_without_modifier = format!("{}", key.join(key_separator));
         let key_string_text = format!(" {} <{}> ", modifier_str, key_string_without_modifier);
         let text = if let Some(color_index) = color_index {
-            Text::new(&key_string_text)
+            Text::from(&key_string_text)
                 .color_range(color_index, ..modifier_str.width() + 1)
                 .color_range(
                     color_index,
@@ -412,7 +413,7 @@ pub fn style_key_with_modifier(keyvec: &[KeyWithModifier], color_index: Option<u
                 )
                 .opaque()
         } else {
-            Text::new(&key_string_text).opaque()
+            Text::from(&key_string_text).opaque()
         };
         LinePart {
             part: serialize_text(&text),

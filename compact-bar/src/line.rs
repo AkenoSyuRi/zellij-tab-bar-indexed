@@ -1,3 +1,4 @@
+use crate::tab_mouse::TabTarget;
 use ansi_term::ANSIStrings;
 use unicode_width::UnicodeWidthStr;
 
@@ -227,7 +228,7 @@ impl TabLinePopulator {
         LinePart {
             part: ANSIStrings(&styled_parts).to_string(),
             len: text_len,
-            tab_index: Some(tab_index),
+            target: Some(TabTarget::Overflow(tab_index)),
         }
     }
 }
@@ -302,7 +303,7 @@ impl TabLinePrefixBuilder {
                 .paint(prefix_text)
                 .to_string(),
             len: prefix_text.chars().count(),
-            tab_index: None,
+            target: None,
         }
     }
 
@@ -318,7 +319,7 @@ impl TabLinePrefixBuilder {
                     .paint(name_part)
                     .to_string(),
                 len: name_part_len,
-                tab_index: None,
+                target: None,
             })
         } else {
             None
@@ -344,7 +345,7 @@ impl TabLinePrefixBuilder {
             Some(LinePart {
                 part: style.bold().paint(mode_text).to_string(),
                 len: mode_len,
-                tab_index: None,
+                target: None,
             })
         } else {
             None
@@ -389,9 +390,9 @@ impl RightSideElementsBuilder {
 
     fn create_tooltip_indicator(&self, toggle_key: &str, is_active: bool) -> LinePart {
         let key_text = toggle_key;
-        let key = Text::new(key_text).color_all(3).opaque();
+        let key = Text::from(key_text).color_all(3).opaque();
         let ribbon_text = "Tooltip";
-        let mut ribbon = Text::new(ribbon_text);
+        let mut ribbon = Text::from(ribbon_text);
 
         if is_active {
             ribbon = ribbon.selected();
@@ -400,7 +401,7 @@ impl RightSideElementsBuilder {
         LinePart {
             part: format!("{} {}", serialize_text(&key), serialize_ribbon(&ribbon)),
             len: key_text.chars().count() + ribbon_text.chars().count() + 6,
-            tab_index: None,
+            target: None,
         }
     }
 
@@ -438,13 +439,13 @@ impl RightSideElementsBuilder {
             Some(LinePart {
                 part,
                 len: full_len,
-                tab_index: None,
+                target: None,
             })
         } else if short_len <= max_len && config.mode != InputMode::Locked {
             Some(LinePart {
                 part: indicator,
                 len: short_len,
-                tab_index: None,
+                target: None,
             })
         } else {
             None
@@ -603,7 +604,7 @@ impl TabLineBuilder {
         LinePart {
             part: buffer,
             len: space,
-            tab_index: None,
+            target: None,
         }
     }
 }

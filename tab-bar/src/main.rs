@@ -1,25 +1,19 @@
 mod line;
 mod tab;
+#[path = "../../shared/tab_mouse.rs"]
+mod tab_mouse;
 
 use std::cmp::{max, min};
 use std::collections::BTreeMap;
-use std::convert::TryInto;
 
-use tab::get_tab_to_focus;
+use tab_mouse::{LinePart, TabMouse};
 use zellij_tile::prelude::*;
 
 use crate::line::tab_line;
 use crate::tab::tab_style;
 
-#[derive(Debug, Default)]
-pub struct LinePart {
-    part: String,
-    len: usize,
-    tab_index: Option<usize>,
-}
-
 impl LinePart {
-    pub fn append(&mut self, to_append: &LinePart) {
+    fn append(&mut self, to_append: &LinePart) {
         self.part.push_str(&to_append.part);
         self.len += to_append.len;
     }
@@ -29,6 +23,7 @@ impl LinePart {
 struct State {
     tabs: Vec<TabInfo>,
     active_tab_idx: usize,
+    tab_mouse: TabMouse,
     mode_info: ModeInfo,
     tab_line: Vec<LinePart>,
     hide_swap_layout_indication: bool,
@@ -50,12 +45,13 @@ impl ZellijPlugin for State {
             .get("show_tab_indices")
             .map(|s| s == "true")
             .unwrap_or(false);
-        // Request permission to read application state (needed for tab/mode updates)
+        // Request the permissions needed to display, switch, and reorder tabs.
         // NOTE: Don't call set_selectable(false) here - we need to remain selectable
         // so the user can focus this pane and grant permission
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
+            PermissionType::RunActionsAsUser,
         ]);
         subscribe(&[
             EventType::TabUpdate,
@@ -102,19 +98,13 @@ impl ZellijPlugin for State {
                 }
             },
             Event::Mouse(me) => match me {
-                Mouse::LeftClick(_, col) => {
-                    let tab_to_focus = get_tab_to_focus(&self.tab_line, self.active_tab_idx, col);
-                    if let Some(idx) = tab_to_focus {
-                        switch_tab_to(idx.try_into().unwrap());
-                    }
-                },
                 Mouse::ScrollUp(_) => {
                     switch_tab_to(min(self.active_tab_idx + 1, self.tabs.len()) as u32);
                 },
                 Mouse::ScrollDown(_) => {
                     switch_tab_to(max(self.active_tab_idx.saturating_sub(1), 1) as u32);
                 },
-                _ => {},
+                event => self.tab_mouse.handle(event, &self.tab_line, &self.tabs),
             },
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
                 // Now that permission is granted, make pane non-selectable (normal tab-bar behavior)
@@ -129,7 +119,9 @@ impl ZellijPlugin for State {
                 should_render = true;
             },
             Event::PermissionRequestResult(PermissionStatus::Denied) => {
-                eprintln!("Permission denied - tab bar will not function properly");
+                eprintln!(
+                    "Tab bar requires all requested permissions. Grant them in a new session to enable the bar."
+                );
             },
             _ => {
                 eprintln!("Got unrecognized event: {:?}", event);

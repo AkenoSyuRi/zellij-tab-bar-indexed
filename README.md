@@ -1,16 +1,14 @@
 # zellij-tab-bar-indexed
 
-The default [Zellij](https://zellij.dev/) tab-bar and compact-bar plugins with **one additional feature**: optional tab indices display.
+Standalone tab-bar and compact-bar plugins for [Zellij](https://zellij.dev/) with optional tab indices and mouse tab reordering.
 
 ![screenshot](screenshot.png)
 
 ## Why This Exists
 
-These plugins are extracts of Zellij's built-in `tab-bar` and `compact-bar` plugins with a single addition: the `show_tab_indices` option that displays numeric indices (`<1>`, `<2>`, etc.) in tab labels.
+These plugins are based on Zellij's original `tab-bar` and `compact-bar`. The `show_tab_indices` option displays numeric indices (`<1>`, `<2>`, etc.) in tab labels.
 
 This feature is proposed upstream in [zellij-org/zellij#4606](https://github.com/zellij-org/zellij/pull/4606). Until the PR is merged, these standalone plugins let you use it today.
-
-**When the PR is merged**, you can switch back to the built-in plugins.
 
 ## Available Plugins
 
@@ -21,57 +19,30 @@ This feature is proposed upstream in [zellij-org/zellij#4606](https://github.com
 
 ## Installation
 
-### Tab Bar Plugin
+**Both plugins require Zellij 0.46.0 or later.**
 
-In your config (`~/.config/zellij/config.kdl`), find the `plugins` block and replace the `tab-bar` line:
-
-```kdl
-plugins {
-    // Replace this:
-    // tab-bar location="zellij:tab-bar"
-    // With this:
-    tab-bar location="https://github.com/ivoronin/zellij-tab-bar-indexed/releases/latest/download/tab-bar.wasm" {
-        show_tab_indices true
-    }
-    // ... other plugins
-}
-```
-
-### Compact Bar Plugin
-
-In your config (`~/.config/zellij/config.kdl`), find the `plugins` block and replace the `compact-bar` line:
+[Build the plugins from this checkout](#building-from-source). In the `plugins` block of your Zellij `config.kdl`, replace the `tab-bar` entry for the default layout, the `compact-bar` entry for the compact layout, or both. Use the absolute paths to the built WASM files and start a new session.
 
 ```kdl
 plugins {
-    // Replace this:
-    // compact-bar location="zellij:compact-bar"
-    // With this:
-    compact-bar location="https://github.com/ivoronin/zellij-tab-bar-indexed/releases/latest/download/compact-bar.wasm" {
+    tab-bar location="file:/absolute/path/to/tab-bar.wasm" {
         show_tab_indices true
     }
-    // ... other plugins
+    compact-bar location="file:/absolute/path/to/compact-bar.wasm" {
+        show_tab_indices true
+    }
 }
 ```
 
-### First Run - Grant Permission
+### Grant Permissions
 
-On first launch, the plugins request permission to read application state:
+Each plugin requests `ReadApplicationState`, `ChangeApplicationState`, and `RunActionsAsUser` together. These allow it to display tabs, switch between them, and reorder them. Zellij grants or denies the whole request, so the tab bar requires approval before it can display tabs or handle mouse input.
 
-**For tab-bar (top of screen):**
-1. Start zellij
-2. Press `Ctrl+p` (pane mode)
-3. Press `k` to move up to the tab-bar pane
-4. Press `Enter` to focus it
-5. Press `y` to grant permission
+Focus the permission prompt in the bar and press `y`. With the default keybindings, press `Ctrl+p`, then `k` for the top bar or `j` for the bottom bar, then `Enter` and `y`. Zellij saves the approval for future sessions. If you previously approved an older version, approve the new prompt to include `RunActionsAsUser`. If you declined, start a new session to get the prompt again.
 
-**For compact-bar (bottom of screen):**
-1. Start zellij
-2. Press `Ctrl+p` (pane mode)
-3. Press `j` to move down to the compact-bar pane
-4. Press `Enter` to focus it
-5. Press `y` to grant permission
+## Reordering Tabs
 
-Permission persists for future sessions.
+Drag a visible tab onto another tab and release the left mouse button. The tab moves to the drop position and the numbered labels refresh. Click a tab to switch to it.
 
 ## Configuration
 
@@ -89,8 +60,8 @@ Permission persists for future sessions.
 rustup target add wasm32-wasip1
 cargo build --release --target wasm32-wasip1
 # Outputs:
-#   target/wasm32-wasip1/release/tab_bar.wasm
-#   target/wasm32-wasip1/release/compact_bar.wasm
+#   target/wasm32-wasip1/release/tab-bar.wasm
+#   target/wasm32-wasip1/release/compact-bar.wasm
 ```
 
 ## License

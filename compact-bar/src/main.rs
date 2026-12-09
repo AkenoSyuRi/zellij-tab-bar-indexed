@@ -3,13 +3,14 @@ mod clipboard_utils;
 mod keybind_utils;
 mod line;
 mod tab;
+#[path = "../../shared/tab_mouse.rs"]
+mod tab_mouse;
 mod tooltip;
 
 use std::cmp::{max, min};
 use std::collections::BTreeMap;
-use std::convert::TryInto;
 
-use tab::get_tab_to_focus;
+use tab_mouse::{LinePart, TabMouse};
 use zellij_tile::prelude::*;
 
 use crate::clipboard_utils::{system_clipboard_error, text_copied_hint};
@@ -25,18 +26,12 @@ const MSG_TOGGLE_TOOLTIP: &str = "toggle_tooltip";
 const MSG_TOGGLE_PERSISTED_TOOLTIP: &str = "toggle_persisted_tooltip";
 const MSG_LAUNCH_TOOLTIP: &str = "launch_tooltip_if_not_launched";
 
-#[derive(Debug, Default)]
-pub struct LinePart {
-    part: String,
-    len: usize,
-    tab_index: Option<usize>,
-}
-
 #[derive(Default)]
 struct State {
     // Tab state
     tabs: Vec<TabInfo>,
     active_tab_idx: usize,
+    tab_mouse: TabMouse,
 
     // Display state
     mode_info: ModeInfo,
@@ -60,7 +55,7 @@ struct State {
     persist: bool,
     is_first_run: bool,
     own_tab_index: Option<usize>,
-    own_client_id: u16,
+    own_client_id: ClientId,
 
     // Keybinding cache
     cached_keybinds: KeybindsVec,
@@ -123,7 +118,9 @@ impl ZellijPlugin for State {
                 true
             },
             Event::PermissionRequestResult(PermissionStatus::Denied) => {
-                eprintln!("Permission denied - compact bar will not function properly");
+                eprintln!(
+                    "Compact bar requires all requested permissions. Grant them in a new session to enable the bar."
+                );
                 false
             },
             _ => false,
@@ -181,12 +178,13 @@ impl State {
                 EventType::InitialKeybinds,
             ]);
         } else {
-            // Request permission to read application state (needed for tab/mode updates)
+            // Request the permissions needed to display, switch, and reorder tabs.
             // NOTE: Don't call set_selectable(false) here - we need to remain selectable
             // so the user can focus this pane and grant permission
             request_permission(&[
                 PermissionType::ReadApplicationState,
                 PermissionType::ChangeApplicationState,
+                PermissionType::RunActionsAsUser,
             ]);
             subscribe(&[
                 EventType::TabUpdate,
@@ -309,10 +307,9 @@ impl State {
         }
 
         match mouse_event {
-            Mouse::LeftClick(_, col) => self.handle_tab_click(col),
             Mouse::ScrollUp(_) => self.scroll_tab_up(),
             Mouse::ScrollDown(_) => self.scroll_tab_down(),
-            _ => {},
+            event => self.tab_mouse.handle(event, &self.tab_line, &self.tabs),
         }
     }
 
@@ -396,12 +393,6 @@ impl State {
         None
     }
 
-    fn handle_tab_click(&self, col: usize) {
-        if let Some(tab_idx) = get_tab_to_focus(&self.tab_line, self.active_tab_idx, col) {
-            switch_tab_to(tab_idx.try_into().unwrap());
-        }
-    }
-
     fn scroll_tab_up(&self) {
         let next_tab = min(self.active_tab_idx + 1, self.tabs.len());
         switch_tab_to(next_tab as u32);
@@ -424,6 +415,7 @@ impl State {
                 | InputMode::EnterSearch
                 | InputMode::RenameTab
                 | InputMode::RenamePane
+                | InputMode::RenameSession
                 | InputMode::Prompt
                 | InputMode::Tmux
         )
@@ -615,7 +607,7 @@ impl State {
     }
 }
 
-fn bind_toggle_key_config(toggle_key: &str, client_id: u16) -> String {
+fn bind_toggle_key_config(toggle_key: &str, client_id: ClientId) -> String {
     format!(
         r#"
         keybinds {{
