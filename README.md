@@ -1,6 +1,6 @@
 # zellij-tab-bar-indexed
 
-Standalone tab-bar and compact-bar plugins for [Zellij](https://zellij.dev/) with optional tab indices and mouse tab reordering.
+Standalone tab-bar and compact-bar plugins for [Zellij](https://zellij.dev/) with centered tabs and optional tab indices.
 
 ![screenshot](screenshot.png)
 
@@ -18,6 +18,7 @@ This feature is proposed upstream in [zellij-org/zellij#4606](https://github.com
 | `compact-bar.wasm` | Compact bar with mode indicator and tooltip support |
 
 Both plugins center the visible tabs as a group across the full bar. If the centered group would overlap the session information or status indicators, it shifts just far enough to fit between them.
+On narrow terminals, the bars shorten the session prefix and truncate long labels at grapheme boundaries. Tabs show Zellij's attention and mute markers.
 
 ## Installation
 
@@ -36,21 +37,29 @@ plugins {
 }
 ```
 
+On Windows, use a drive-letter path such as `file:D:/plugins/tab-bar.wasm`.
+
 ### Grant Permissions
 
 Each plugin requests `ReadApplicationState`, `ChangeApplicationState`, and `RunActionsAsUser` together. These allow it to display tabs, switch between them, and reorder them. Zellij grants or denies the whole request, so the tab bar requires approval before it can display tabs or handle mouse input.
 
 Focus the permission prompt in the bar and press `y`. With the default keybindings, press `Ctrl+p`, then `k` for the top bar or `j` for the bottom bar, then `Enter` and `y`. Zellij saves the approval for future sessions. If you previously approved an older version, approve the new prompt to include `RunActionsAsUser`. If you declined, start a new session to get the prompt again.
 
-## Reordering Tabs
+## Tab Mouse Controls
 
-Hold the left mouse button and drag until the tab shifts to its new position. Tab numbers update as you drag. Release over a tab to apply the order, or outside the tabs to cancel. Click a tab to switch to it, or right-click it to open Zellij's tab menu.
+Hold the left mouse button and drag a tab to change the session's tab order while dragging. The numbers follow the new order. Releasing focuses the dragged tab and keeps the order, including when the pointer leaves the bar.
+
+Click a tab to switch to it, or use the mouse wheel to switch between tabs. Right-click a tab or empty space to open Zellij's tab or bar menu. Double-click the active tab to rename it or double-click empty space to create a tab. The standard bar also has a `+` button for creating a tab.
+
+Click the session indicator to open Zellij's session panel. In the compact bar, clicking the mode label returns to the configured base mode.
 
 ## Configuration
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `show_tab_indices` | bool | `false` | Show `<1>`, `<2>`, etc. in tab labels |
+| `double_click_tab` | string | `rename` | Set to `none` to disable double-click renaming |
+| `double_click_empty` | string | `new_tab` | Set to `none` to disable double-click tab creation |
 
 ### Compact Bar Limitations
 

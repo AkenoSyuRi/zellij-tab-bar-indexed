@@ -12,6 +12,5 @@ repository = "https://github.com/ivoronin/zellij-tab-bar-indexed"
 
 [dependencies]
 ansi_term = "0.12"
-unicode-width = "0.1.8"
 zellij-tile = "0.46"
 zellij-tile-utils = "0.46"

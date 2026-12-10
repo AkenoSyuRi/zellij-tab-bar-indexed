@@ -1,41 +1,62 @@
 mod action_types;
+#[path = "../../shared/bar_line.rs"]
+mod bar_line;
 mod clipboard_utils;
 mod keybind_utils;
 mod line;
+#[path = "../../shared/session_indicator.rs"]
+mod session_indicator;
+#[path = "../../shared/tab.rs"]
 mod tab;
 #[path = "../../shared/tab_mouse.rs"]
 mod tab_mouse;
 mod tooltip;
 
-use std::cmp::{max, min};
 use std::collections::BTreeMap;
 
-use tab_mouse::{LinePart, TabMouse, TabTarget};
+use session_indicator::SessionIndicator;
+use tab_mouse::{LinePart, TabMouse};
+use zellij_tile::graphemes::display_width;
 use zellij_tile::prelude::*;
 
+use crate::bar_line::PREFIX_TEXT;
 use crate::clipboard_utils::{system_clipboard_error, text_copied_hint};
-use crate::line::tab_line;
-use crate::tab::tab_style;
+use crate::line::{tab_line, TabLineStyle};
+use crate::tab::{render_tabs, TabStyle};
 use crate::tooltip::TooltipRenderer;
-
-static ARROW_SEPARATOR: &str = "";
 
 const CONFIG_IS_TOOLTIP: &str = "is_tooltip";
 const CONFIG_TOGGLE_TOOLTIP_KEY: &str = "tooltip";
 const MSG_TOGGLE_TOOLTIP: &str = "toggle_tooltip";
 const MSG_TOGGLE_PERSISTED_TOOLTIP: &str = "toggle_persisted_tooltip";
 const MSG_LAUNCH_TOOLTIP: &str = "launch_tooltip_if_not_launched";
+const BAR_EVENTS: &[EventType] = &[
+    EventType::TabUpdate,
+    EventType::PaneUpdate,
+    EventType::ModeUpdate,
+    EventType::Mouse,
+    EventType::ActionComplete,
+    EventType::CopyToClipboard,
+    EventType::InputReceived,
+    EventType::SystemClipboardFailure,
+    EventType::PermissionRequestResult,
+    EventType::InitialKeybinds,
+    EventType::SessionCountsUpdate,
+    EventType::GlobalAttentionUpdate,
+];
 
 #[derive(Default)]
 struct State {
     // Tab state
     tabs: Vec<TabInfo>,
-    active_tab_idx: usize,
+    active_tab_number: usize,
     tab_mouse: TabMouse,
 
     // Display state
     mode_info: ModeInfo,
+    has_mode_info: bool,
     tab_line: Vec<LinePart>,
+    session_indicator: SessionIndicator,
     display_area_rows: usize,
     display_area_cols: usize,
 
@@ -61,13 +82,6 @@ struct State {
     cached_keybinds: KeybindsVec,
 }
 
-struct TabRenderData {
-    tabs: Vec<LinePart>,
-    active_tab_index: usize,
-    active_swap_layout_name: Option<String>,
-    is_swap_layout_dirty: bool,
-}
-
 register_plugin!(State);
 
 impl ZellijPlugin for State {
@@ -82,9 +96,8 @@ impl ZellijPlugin for State {
 
     fn update(&mut self, event: Event) -> bool {
         self.is_first_run = false;
-        let is_mouse_event = matches!(&event, Event::Mouse(_));
 
-        let should_render = match event {
+        match event {
             Event::InitialKeybinds(keybinds) => {
                 self.cached_keybinds = keybinds;
                 if !self.cached_keybinds.is_empty() {
@@ -103,6 +116,12 @@ impl ZellijPlugin for State {
             Event::TabUpdate(tabs) => self.handle_tab_update(tabs),
             Event::PaneUpdate(pane_manifest) => self.handle_pane_update(pane_manifest),
             Event::Mouse(mouse_event) => self.handle_mouse_event(mouse_event),
+            Event::ActionComplete(action, _, context) => {
+                self.tab_mouse.action_completed(action, context, &self.tabs)
+            },
+            event @ (Event::SessionCountsUpdate(_) | Event::GlobalAttentionUpdate(_)) => {
+                self.session_indicator.update(event)
+            },
             Event::CopyToClipboard(copy_destination) => {
                 self.handle_clipboard_copy(copy_destination)
             },
@@ -112,7 +131,7 @@ impl ZellijPlugin for State {
                 // Now that permission is granted, make pane non-selectable (normal bar behavior)
                 set_selectable(false);
                 // Re-subscribe to events after permission is granted
-                self.resubscribe_events();
+                subscribe(BAR_EVENTS);
                 true
             },
             Event::PermissionRequestResult(PermissionStatus::Denied) => {
@@ -122,21 +141,20 @@ impl ZellijPlugin for State {
                 false
             },
             _ => false,
-        };
-        if should_render && !is_mouse_event {
-            self.tab_mouse.cancel_drag();
         }
-        should_render
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
+        if !self.is_tooltip && self.session_indicator.handle_pipe(&message) {
+            return true;
+        }
         if self.is_tooltip && message.is_private {
             self.handle_tooltip_pipe(message);
         } else if message.name == MSG_TOGGLE_TOOLTIP
             && message.is_private
             && self.toggle_tooltip_key.is_some()
             // only launch once per plugin instance
-            && self.own_tab_index == Some(self.active_tab_idx.saturating_sub(1))
+            && self.own_tab_index == Some(self.active_tab_number.saturating_sub(1))
             // only launch once per client of plugin instance
             && Some(format!("{}", self.own_client_id)) == message.payload
         {
@@ -156,6 +174,7 @@ impl ZellijPlugin for State {
 
 impl State {
     fn initialize_configuration(&mut self, configuration: BTreeMap<String, String>) {
+        self.tab_mouse = TabMouse::from_configuration(&configuration);
         self.config = configuration.clone();
         self.is_tooltip = self.parse_bool_config(CONFIG_IS_TOOLTIP, false);
         self.show_tab_indices = self.parse_bool_config("show_tab_indices", false);
@@ -188,31 +207,8 @@ impl State {
                 PermissionType::ChangeApplicationState,
                 PermissionType::RunActionsAsUser,
             ]);
-            subscribe(&[
-                EventType::TabUpdate,
-                EventType::PaneUpdate,
-                EventType::ModeUpdate,
-                EventType::Mouse,
-                EventType::CopyToClipboard,
-                EventType::InputReceived,
-                EventType::SystemClipboardFailure,
-                EventType::PermissionRequestResult,
-                EventType::InitialKeybinds,
-            ]);
+            subscribe(BAR_EVENTS);
         }
-    }
-
-    fn resubscribe_events(&self) {
-        subscribe(&[
-            EventType::TabUpdate,
-            EventType::PaneUpdate,
-            EventType::ModeUpdate,
-            EventType::Mouse,
-            EventType::CopyToClipboard,
-            EventType::InputReceived,
-            EventType::SystemClipboardFailure,
-            EventType::InitialKeybinds,
-        ]);
     }
 
     fn configure_keybinds(&self) {
@@ -235,7 +231,8 @@ impl State {
 
     // Event handlers
     fn handle_mode_update(&mut self, mode_info: ModeInfo) -> bool {
-        let should_render = self.mode_info != mode_info;
+        let should_render = !self.has_mode_info || self.mode_info != mode_info;
+        self.has_mode_info = true;
         let old_mode = self.mode_info.mode;
         let new_mode = mode_info.mode;
         let base_mode = mode_info.base_mode.unwrap_or(InputMode::Normal);
@@ -277,16 +274,16 @@ impl State {
         self.update_display_area(&tabs);
 
         if let Some(active_tab_index) = tabs.iter().position(|t| t.active) {
-            let active_tab_idx = active_tab_index + 1; // Convert to 1-based indexing
-            let should_render = self.active_tab_idx != active_tab_idx || self.tabs != tabs;
+            let active_tab_number = active_tab_index + 1; // Convert to 1-based indexing
+            let should_render = self.active_tab_number != active_tab_number || self.tabs != tabs;
 
-            if self.is_tooltip && self.active_tab_idx != active_tab_idx {
-                self.move_tooltip_to_new_tab(active_tab_idx);
+            if self.is_tooltip && self.active_tab_number != active_tab_number {
+                self.move_tooltip_to_new_tab(active_tab_number);
             }
 
-            self.active_tab_idx = active_tab_idx;
+            self.active_tab_number = active_tab_number;
             self.tabs = tabs;
-            should_render
+            self.tab_mouse.tabs_updated(&self.tabs) || should_render
         } else {
             false
         }
@@ -308,12 +305,12 @@ impl State {
             return false;
         }
 
-        match mouse_event {
-            Mouse::ScrollUp(_) => self.scroll_tab_up(),
-            Mouse::ScrollDown(_) => self.scroll_tab_down(),
-            event => return self.tab_mouse.handle(event, &self.tab_line, &self.tabs),
-        }
-        false
+        self.tab_mouse.handle(
+            mouse_event,
+            &self.tab_line,
+            &self.tabs,
+            self.active_tab_number,
+        )
     }
 
     fn handle_clipboard_copy(&mut self, copy_destination: CopyDestination) -> bool {
@@ -394,16 +391,6 @@ impl State {
             }
         }
         None
-    }
-
-    fn scroll_tab_up(&self) {
-        let next_tab = min(self.active_tab_idx + 1, self.tabs.len());
-        switch_tab_to(next_tab as u32);
-    }
-
-    fn scroll_tab_down(&self) {
-        let prev_tab = max(self.active_tab_idx.saturating_sub(1), 1);
-        switch_tab_to(prev_tab as u32);
     }
 
     fn clear_clipboard_state(&mut self) {
@@ -503,11 +490,12 @@ impl State {
     }
 
     fn render_tab_line(&mut self, cols: usize) {
+        if self.text_copy_destination.is_some() || self.display_system_clipboard_failure {
+            self.tab_line = self.tab_mouse.layout(cols, &self.tabs, |_, _| Vec::new());
+        }
         if let Some(copy_destination) = self.text_copy_destination {
-            self.tab_line.clear();
             self.render_clipboard_hint(copy_destination);
         } else if self.display_system_clipboard_failure {
-            self.tab_line.clear();
             self.render_clipboard_error();
         } else {
             self.render_tabs(cols);
@@ -537,24 +525,37 @@ impl State {
     }
 
     fn render_tabs(&mut self, cols: usize) {
-        if self.tabs.is_empty() {
+        if !self.has_mode_info || self.tabs.is_empty() {
             return;
         }
-        self.tab_mouse.set_width(cols);
-
-        let mut tab_data = self.prepare_tab_data();
-        if !self
+        let active = self.tabs.iter().position(|tab| tab.active).unwrap_or(0);
+        let max_width = cols.saturating_sub(display_width(PREFIX_TEXT));
+        self.tab_line = self
             .tab_mouse
-            .update_preview_line(&mut self.tab_line, &mut tab_data.tabs)
-        {
-            self.tab_line = tab_line(
-                &self.mode_info,
-                tab_data,
-                cols,
-                self.toggle_tooltip_key.clone(),
-                self.tooltip_is_active,
-            );
-        }
+            .layout(cols, &self.tabs, |hovered, dragged_tab_id| {
+                let tabs = render_tabs(
+                    &self.tabs,
+                    TabStyle {
+                        mode: &self.mode_info,
+                        max_width,
+                        show_indices: self.show_tab_indices,
+                        hovered,
+                        dragged_tab_id,
+                    },
+                );
+                tab_line(
+                    tabs,
+                    active,
+                    cols,
+                    TabLineStyle {
+                        mode: &self.mode_info,
+                        session_indicator: &self.session_indicator,
+                        tooltip_key: self.toggle_tooltip_key.as_deref(),
+                        tooltip_active: self.tooltip_is_active,
+                        hovered,
+                    },
+                )
+            });
 
         let output = self
             .tab_line
@@ -562,70 +563,6 @@ impl State {
             .fold(String::new(), |acc, part| acc + &part.part);
 
         self.render_background_with_text(&output);
-    }
-
-    fn prepare_tab_data(&self) -> TabRenderData {
-        let mut all_tabs = Vec::new();
-        let mut active_tab_index = 0;
-        let mut active_swap_layout_name = None;
-        let mut is_swap_layout_dirty = false;
-        let mut is_alternate_tab = false;
-
-        for (position, tab) in self
-            .tab_mouse
-            .tabs_for_render(&self.tabs)
-            .into_iter()
-            .enumerate()
-        {
-            let tab_name = self.get_tab_display_name(tab);
-
-            if tab.active {
-                active_tab_index = position;
-                if self.mode_info.mode != InputMode::RenameTab {
-                    is_swap_layout_dirty = tab.is_swap_layout_dirty;
-                    active_swap_layout_name = tab.active_swap_layout_name.clone();
-                }
-            }
-
-            let tab_index = if self.show_tab_indices {
-                Some(position + 1)
-            } else {
-                None
-            };
-
-            let styled_tab = tab_style(
-                tab_name,
-                tab,
-                is_alternate_tab,
-                self.mode_info.style.colors,
-                self.mode_info.capabilities,
-                tab_index,
-            );
-
-            is_alternate_tab = !is_alternate_tab;
-            all_tabs.push(LinePart {
-                target: Some(TabTarget::Tab {
-                    id: tab.tab_id,
-                    position,
-                }),
-                ..styled_tab
-            });
-        }
-
-        TabRenderData {
-            tabs: all_tabs,
-            active_tab_index,
-            active_swap_layout_name,
-            is_swap_layout_dirty,
-        }
-    }
-
-    fn get_tab_display_name(&self, tab: &TabInfo) -> String {
-        let mut tab_name = tab.name.clone();
-        if tab.active && self.mode_info.mode == InputMode::RenameTab && tab_name.is_empty() {
-            tab_name = "Enter name...".to_string();
-        }
-        tab_name
     }
 }
 

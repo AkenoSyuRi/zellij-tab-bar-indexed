@@ -3,7 +3,7 @@
 ## Project Structure
 
 - `tab-bar/src/` contains the standard ribbon-style bar. `compact-bar/src/` contains the compact bar, mode indicators, and tooltip code.
-- Each plugin handles events in `main.rs`, lays out the bar in `line.rs`, and draws tab labels in `tab.rs`. Both include `shared/tab_mouse.rs` for hit testing, clicks, and drag-and-drop.
+- Each plugin handles events in `main.rs` and assembles its bar in `line.rs`. Both use `shared/bar_line.rs` for session prefixes and centered layout, `shared/tab.rs` for labels, `shared/tab_mouse.rs` for mouse interaction, and `shared/session_indicator.rs` for the session dropdown.
 - `README.md` documents installation and permissions. `screenshot.png` shows the UI. `.github/workflows/release.yml` builds both plugins and publishes artifacts for release tags.
 
 ## Build and Run Locally
@@ -23,7 +23,7 @@ Use four-space indentation, `snake_case` for modules and functions, and `UpperCa
 
 ## Testing
 
-The repository relies on the WASM release build and manual smoke tests. When changing shared behavior, load both bars in a fresh Zellij session with several tabs. Check single-click switching, wheel navigation, drag order, updated indices with `show_tab_indices true`, and cancellation when releasing outside the bar. For permission changes, test the prompt and confirm the bar renders after approval.
+Run `cargo test --workspace --target <host-triple>` for both plugins, including the shared rendering regressions in `shared/tab_layout_tests.rs`. Use the host triple from `rustc -vV`. Build the release WASMs and load both bars in a fresh Zellij session with several tabs. Compare the [tab mouse controls](README.md#tab-mouse-controls) with the built-in bars. With `show_tab_indices true`, verify that the session order and indices update during the drag. Release outside the bar and confirm that the order is kept and the dragged tab is focused. For permission changes, test the prompt and confirm the bar renders after approval.
 
 ## Commits and Pull Requests
 

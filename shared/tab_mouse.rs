@@ -1,12 +1,40 @@
+use std::cmp::{max, min};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+use tests::write_focus_command;
 use zellij_tile::prelude::actions::Action;
+use zellij_tile::prelude::plugin_api::plugin_command::ProtobufPluginCommand;
 use zellij_tile::prelude::*;
+#[cfg(not(test))]
+use zellij_tile::shim::object_to_stdout as write_focus_command;
+
+const TAB_DRAG_CONTEXT_KEY: &str = "bars_tab_drag";
+
+pub(crate) type TabId = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabTarget {
-    Tab { id: usize, position: usize },
+    Tab {
+        id: TabId,
+        position: usize,
+    },
     Overflow(usize),
+    #[allow(dead_code, reason = "The compact bar has no new-tab button")]
+    NewTab,
+    #[allow(dead_code, reason = "Only the compact bar shows a mode label")]
+    Mode(InputMode),
+    Breadcrumb,
+    SessionIndicator,
+}
+
+impl TabTarget {
+    fn position(self) -> Option<usize> {
+        match self {
+            Self::Tab { position, .. } | Self::Overflow(position) => Some(position),
+            Self::NewTab | Self::Mode(_) | Self::Breadcrumb | Self::SessionIndicator => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -16,154 +44,349 @@ pub(crate) struct LinePart {
     pub(crate) target: Option<TabTarget>,
 }
 
-#[derive(Default, Debug)]
-pub(crate) struct TabMouse {
-    pressed: Option<(isize, TabTarget)>,
-    preview_position: Option<usize>,
-    width: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickTarget {
+    Tab { position: usize },
+    Empty,
+    Other,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum DropAction {
-    Move { id: usize, position: usize },
-    Switch(u32),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingMove {
+    tab_id: TabId,
+    target_position: usize,
+    request_id: u64,
+}
+
+#[derive(Debug, Default)]
+enum DragMotion {
+    #[default]
+    Ready,
+    Moving(PendingMove),
+    AwaitingLayout,
+}
+
+#[derive(Debug, Default)]
+struct TabDrag {
+    tab_id: TabId,
+    motion: DragMotion,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct TabMouse {
+    drag: Option<TabDrag>,
+    focus_when_settled: Option<PendingMove>,
+    next_move_request: u64,
+    cols: usize,
+    hover_col: Option<usize>,
+    hovered: Option<TabTarget>,
+    last_left_click: Option<ClickTarget>,
+    disable_double_click_tab: bool,
+    disable_double_click_empty: bool,
 }
 
 impl TabMouse {
-    pub(crate) fn cancel_drag(&mut self) {
-        self.pressed = None;
-        self.preview_position = None;
-    }
-
-    pub(crate) fn set_width(&mut self, cols: usize) {
-        if self.width != cols {
-            self.cancel_drag();
-            self.width = cols;
+    pub(crate) fn from_configuration(configuration: &BTreeMap<String, String>) -> Self {
+        Self {
+            disable_double_click_tab: configuration
+                .get("double_click_tab")
+                .is_some_and(|value| value.trim() == "none"),
+            disable_double_click_empty: configuration
+                .get("double_click_empty")
+                .is_some_and(|value| value.trim() == "none"),
+            ..Self::default()
         }
     }
 
-    pub(crate) fn handle(&mut self, event: Mouse, line: &[LinePart], tabs: &[TabInfo]) -> bool {
+    pub(crate) fn layout(
+        &mut self,
+        cols: usize,
+        tabs: &[TabInfo],
+        mut compose: impl FnMut(Option<TabTarget>, Option<TabId>) -> Vec<LinePart>,
+    ) -> Vec<LinePart> {
+        self.cols = cols;
+        self.hover_col = self.hover_col.filter(|col| *col < cols);
+        let previous = self.hover_col.and(self.hovered);
+        let dragged_tab_id = self.drag.as_ref().map(|drag| drag.tab_id);
+        let line = compose(previous, dragged_tab_id);
+        self.hovered = self.hover_target(&line, tabs);
+        if let Some(drag) = self.drag.as_mut() {
+            if matches!(drag.motion, DragMotion::AwaitingLayout) {
+                drag.motion = DragMotion::Ready;
+            }
+        }
+        if self.hovered == previous {
+            line
+        } else {
+            compose(self.hovered, dragged_tab_id)
+        }
+    }
+
+    pub(crate) fn tabs_updated(&mut self, tabs: &[TabInfo]) -> bool {
+        self.settle_move(tabs, |pending| {
+            tabs.iter()
+                .find(|tab| tab.tab_id == pending.tab_id)
+                .is_none_or(|tab| tab.position == pending.target_position)
+        })
+    }
+
+    pub(crate) fn action_completed(
+        &mut self,
+        action: Action,
+        context: BTreeMap<String, String>,
+        tabs: &[TabInfo],
+    ) -> bool {
+        let Action::MoveTabToPosition { id, position } = action else {
+            return false;
+        };
+        let request_id = context
+            .get(TAB_DRAG_CONTEXT_KEY)
+            .and_then(|id| id.parse::<u64>().ok());
+        self.settle_move(tabs, |pending| {
+            request_id == Some(pending.request_id)
+                && (id, position) == (pending.tab_id as u64, pending.target_position as u64)
+        })
+    }
+
+    pub(crate) fn handle(
+        &mut self,
+        event: Mouse,
+        line: &[LinePart],
+        tabs: &[TabInfo],
+        active_tab_number: usize,
+    ) -> bool {
         match event {
-            Mouse::LeftClick(row, col) => {
-                self.pressed = target_at(line, col).map(|target| (row, target));
-                self.preview_position.take().is_some()
-            },
-            Mouse::RightClick(row, col) => {
-                if let Some(TabTarget::Tab { id, .. }) = target_at(line, col) {
-                    if let Some(tab) = tabs.iter().find(|tab| tab.tab_id == id) {
-                        open_context_menu(
-                            ContextMenuTarget::Tab(tab.position),
-                            row.max(0) as usize,
-                            col,
-                        );
-                    }
-                }
-                false
-            },
-            Mouse::Hold(row, col) => {
-                let Some((start_row, TabTarget::Tab { id: source, .. })) = self.pressed else {
-                    return false;
-                };
-                if row != start_row || !matches!(target_at(line, col), Some(TabTarget::Tab { .. }))
-                {
-                    return self.preview_position.take().is_some();
-                }
-                let Some(position) = drag_target_at(line, col, source) else {
-                    return false;
-                };
-                let preview = tabs
-                    .get(position)
-                    .filter(|tab| tab.tab_id != source)
-                    .map(|_| position);
-                let changed = self.preview_position != preview;
-                self.preview_position = preview;
-                changed
-            },
-            Mouse::Release(row, col) => {
-                let preview = self.preview_position.take();
-                let Some((start_row, source)) = self.pressed.take() else {
-                    return false;
-                };
-                if start_row != row {
-                    return preview.is_some();
-                }
-                match drop_action_at(line, col, source, preview, tabs) {
-                    Some(DropAction::Move { id, position }) => {
-                        run_action(
-                            Action::MoveTabToPosition {
-                                id: id as u64,
-                                position: position as u64,
-                            },
-                            BTreeMap::new(),
-                        );
-                        // Let TabUpdate replace the preview without flashing the old order.
-                        return false;
+            Mouse::LeftClick(_, col) => {
+                let hover_changed = self.update_hover(line, tabs, col);
+                let was_dragging = self.drag.take().is_some();
+                self.focus_when_settled = None;
+                self.last_left_click = Some(click_target(line, col));
+                match part_at(line, col).and_then(|part| part.target) {
+                    Some(TabTarget::Tab { id, .. }) => {
+                        self.drag = Some(TabDrag {
+                            tab_id: id,
+                            motion: DragMotion::Ready,
+                        });
                     },
-                    Some(DropAction::Switch(index)) => switch_tab_to(index),
+                    Some(TabTarget::Overflow(position)) => switch_tab_to(position as u32 + 1),
+                    Some(TabTarget::NewTab) => open_new_tab(),
+                    Some(TabTarget::Mode(base)) => switch_to_input_mode(&base),
+                    Some(TabTarget::Breadcrumb) => focus_host_session(),
+                    Some(TabTarget::SessionIndicator) => {
+                        run_action(Action::ToggleSessionCard, BTreeMap::new());
+                    },
                     None => {},
                 }
-                preview.is_some()
+                hover_changed || was_dragging || self.drag.is_some()
+            },
+            Mouse::Hold(_, col) => {
+                self.record_hover(col);
+                self.move_dragged_tab(line, col);
+                false
+            },
+            Mouse::Release(_, col) => {
+                let hover_changed = self.update_hover(line, tabs, col);
+                let Some(drag) = self.drag.take() else {
+                    return hover_changed;
+                };
+                // Let the in-flight reorder settle before switching tabs.
+                if let DragMotion::Moving(pending) = drag.motion {
+                    self.focus_when_settled = Some(pending);
+                } else {
+                    focus_tab(tabs, drag.tab_id);
+                }
+                true
+            },
+            Mouse::Hover(_, col) => self.update_hover(line, tabs, col),
+            Mouse::DoubleClick(_, col) => {
+                let was_dragging = self.drag.take().is_some();
+                self.focus_when_settled = None;
+                self.double_click(line, col, tabs);
+                was_dragging
+            },
+            Mouse::RightClick(row, col) => {
+                let target = part_at(line, col)
+                    .and_then(|part| part.target?.position())
+                    .map_or(ContextMenuTarget::Bar, ContextMenuTarget::Tab);
+                open_context_menu(target, row.max(0) as usize, col);
+                false
+            },
+            Mouse::ScrollUp(_) => {
+                switch_tab_to(min(active_tab_number + 1, tabs.len()) as u32);
+                false
+            },
+            Mouse::ScrollDown(_) => {
+                switch_tab_to(max(active_tab_number.saturating_sub(1), 1) as u32);
+                false
             },
             _ => false,
         }
     }
 
-    pub(crate) fn tabs_for_render<'a>(&self, tabs: &'a [TabInfo]) -> Vec<&'a TabInfo> {
-        let mut ordered: Vec<_> = tabs.iter().collect();
-        if let (Some((_, TabTarget::Tab { id: source, .. })), Some(position)) = (
-            self.pressed,
-            self.preview_position.filter(|&pos| pos < tabs.len()),
-        ) {
-            if let Some(index) = ordered.iter().position(|tab| tab.tab_id == source) {
-                let tab = ordered.remove(index);
-                ordered.insert(position, tab);
-            }
-        }
-        ordered
+    fn record_hover(&mut self, col: usize) {
+        self.hover_col = (col < self.cols).then_some(col);
     }
 
-    pub(crate) fn update_preview_line(&self, line: &mut [LinePart], tabs: &mut [LinePart]) -> bool {
-        if self.preview_position.is_none() {
-            return false;
+    fn hover_target(&self, line: &[LinePart], tabs: &[TabInfo]) -> Option<TabTarget> {
+        let target = part_at(line, self.hover_col?)?.target?;
+        match target {
+            TabTarget::Tab { id, .. } if tabs.iter().any(|tab| tab.tab_id == id && tab.active) => {
+                None
+            },
+            TabTarget::Overflow(_) => None,
+            _ => Some(target),
         }
-        let mut visible = line.iter().filter_map(|part| match part.target {
-            Some(TabTarget::Tab { position, .. }) => Some((position, part.len)),
-            _ => None,
-        });
-        let Some((old_width, new_width)) =
-            visible.try_fold((0, 0), |(old_width, new_width), (position, len)| {
-                Some((old_width + len, new_width + tabs.get(position)?.len))
-            })
-        else {
-            return false;
+    }
+
+    fn update_hover(&mut self, line: &[LinePart], tabs: &[TabInfo], col: usize) -> bool {
+        self.record_hover(col);
+        let target = self.hover_target(line, tabs);
+        std::mem::replace(&mut self.hovered, target) != target
+    }
+
+    fn move_dragged_tab(&mut self, line: &[LinePart], col: usize) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
         };
-        if old_width == 0
-            || old_width != new_width
-            || line.iter().map(|part| part.len).sum::<usize>() > self.width
-        {
-            return false;
+        if !matches!(drag.motion, DragMotion::Ready) {
+            return;
         }
-        // Keep the same visible slots so a preview cannot hide the dragged tab.
-        for part in line {
-            if let Some(TabTarget::Tab { position, .. }) = part.target {
-                *part = std::mem::take(&mut tabs[position]);
+        let Some(position) = drag_target_at(line, col, drag.tab_id) else {
+            return;
+        };
+        self.next_move_request += 1;
+        drag.motion = DragMotion::Moving(PendingMove {
+            tab_id: drag.tab_id,
+            target_position: position,
+            request_id: self.next_move_request,
+        });
+        run_action(
+            Action::MoveTabToPosition {
+                id: drag.tab_id as u64,
+                position: position as u64,
+            },
+            BTreeMap::from([(
+                TAB_DRAG_CONTEXT_KEY.to_owned(),
+                self.next_move_request.to_string(),
+            )]),
+        );
+    }
+
+    fn settle_move(&mut self, tabs: &[TabInfo], settled: impl Fn(PendingMove) -> bool) -> bool {
+        if let Some(pending) = self.focus_when_settled.filter(|pending| settled(*pending)) {
+            self.focus_when_settled = None;
+            focus_tab(tabs, pending.tab_id);
+        }
+        if let Some(drag) = self.drag.as_mut() {
+            if matches!(drag.motion, DragMotion::Moving(pending) if settled(pending)) {
+                drag.motion = DragMotion::AwaitingLayout;
+                return true;
             }
         }
-        true
+        false
+    }
+
+    fn double_click(&mut self, line: &[LinePart], col: usize, tabs: &[TabInfo]) {
+        let target = click_target(line, col);
+        if self.last_left_click.take() != Some(target) {
+            return;
+        }
+        match target {
+            ClickTarget::Tab { position } if !self.disable_double_click_tab => {
+                if let Some(tab) = tabs.iter().find(|tab| tab.position == position) {
+                    if !tab.active {
+                        switch_tab_to(position as u32 + 1);
+                    }
+                    run_action(
+                        Action::StartRenameTabByTabId {
+                            id: tab.tab_id as u64,
+                        },
+                        BTreeMap::new(),
+                    );
+                }
+            },
+            ClickTarget::Empty if !self.disable_double_click_empty => open_new_tab(),
+            _ => {},
+        }
     }
 }
 
-fn target_at(line: &[LinePart], mut col: usize) -> Option<TabTarget> {
+fn focus_tab(tabs: &[TabInfo], id: TabId) {
+    if tabs.iter().any(|tab| tab.tab_id == id && !tab.active) {
+        // Zellij 0.46 exposes SwitchTabToId on the plugin wire, without a tile shim.
+        let command = ProtobufPluginCommand::try_from(PluginCommand::SwitchTabToId(id as u64))
+            .expect("SwitchTabToId is supported by the Zellij plugin protocol");
+        write_focus_command(&command.encode_to_vec());
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            host_run_plugin_command();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "zellij")]
+extern "C" {
+    fn host_run_plugin_command();
+}
+
+fn open_new_tab() {
+    run_action(
+        Action::NewTab {
+            tiled_layout: None,
+            floating_layouts: vec![],
+            swap_tiled_layouts: None,
+            swap_floating_layouts: None,
+            tab_name: None,
+            should_change_focus_to_new_tab: true,
+            cwd: None,
+            initial_panes: None,
+            first_pane_unblock_condition: None,
+        },
+        BTreeMap::new(),
+    );
+}
+
+fn part_at(line: &[LinePart], mut col: usize) -> Option<&LinePart> {
     for part in line {
         if col < part.len {
-            return part.target;
+            return Some(part);
         }
         col -= part.len;
     }
     None
 }
 
-fn drag_target_at(line: &[LinePart], col: usize, source: usize) -> Option<usize> {
+fn click_target(line: &[LinePart], col: usize) -> ClickTarget {
+    match part_at(line, col) {
+        None => ClickTarget::Empty,
+        Some(part) => match part.target {
+            Some(target) => target
+                .position()
+                .map_or(ClickTarget::Other, |position| ClickTarget::Tab { position }),
+            None if is_blank(&part.part) => ClickTarget::Empty,
+            None => ClickTarget::Other,
+        },
+    }
+}
+
+fn is_blank(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            while let Some(next) = chars.next() {
+                if ('\x40'..='\x7e').contains(&next) {
+                    break;
+                }
+            }
+        } else if !c.is_whitespace() {
+            return false;
+        }
+    }
+    true
+}
+
+fn drag_target_at(line: &[LinePart], col: usize, source: TabId) -> Option<usize> {
     let mut start = 0;
     let mut source_span = None;
     let mut hovered = None;
@@ -183,187 +406,182 @@ fn drag_target_at(line: &[LinePart], col: usize, source: usize) -> Option<usize>
     let (source_start, source_end) = source_span?;
     let (target, target_start, target_end) = hovered?;
     let source_width = source_end - source_start;
-    // Wait until the dragged tab would still be under the mouse after moving it.
+    // Match Zellij's threshold: move once the dragged tab would still be under the mouse.
     let reaches_left = col < source_start && col - target_start < source_width;
     let reaches_right = col >= source_end && target_end - col <= source_width;
     (reaches_left || reaches_right).then_some(target)
 }
 
-fn drop_action_at(
-    line: &[LinePart],
-    col: usize,
-    source: TabTarget,
-    preview: Option<usize>,
-    tabs: &[TabInfo],
-) -> Option<DropAction> {
-    match (source, target_at(line, col)?) {
-        (TabTarget::Tab { id, .. }, TabTarget::Tab { id: target_id, .. }) => {
-            let tab = tabs.iter().find(|tab| tab.tab_id == id)?;
-            match drag_target_at(line, col, id).or(preview) {
-                Some(position) => (position < tabs.len() && position != tab.position)
-                    .then_some(DropAction::Move { id, position }),
-                None => (id == target_id && !tab.active)
-                    .then_some(DropAction::Switch(tab.position as u32 + 1)),
-            }
-        },
-        (TabTarget::Overflow(source), TabTarget::Overflow(target)) if source == target => {
-            Some(DropAction::Switch(target as u32 + 1))
-        },
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
-    fn test_tabs() -> Vec<TabInfo> {
-        [10, 20, 30]
-            .into_iter()
+    thread_local! {
+        static FOCUS_COMMANDS: RefCell<Vec<PluginCommand>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn write_focus_command(bytes: &[u8]) {
+        let command = ProtobufPluginCommand::decode(bytes)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        FOCUS_COMMANDS.with_borrow_mut(|commands| commands.push(command));
+    }
+
+    fn tabs(ids: &[usize]) -> Vec<TabInfo> {
+        ids.iter()
             .enumerate()
-            .map(|(position, tab_id)| TabInfo {
+            .map(|(position, &tab_id)| TabInfo {
                 tab_id,
                 position,
+                active: tab_id == 30,
                 ..Default::default()
             })
             .collect()
     }
 
-    fn rendered_line(mouse: &TabMouse, tabs: &[TabInfo]) -> Vec<LinePart> {
-        mouse
-            .tabs_for_render(tabs)
-            .into_iter()
-            .enumerate()
-            .map(|(position, tab)| LinePart {
+    fn line(tabs: &[TabInfo]) -> Vec<LinePart> {
+        let padding = LinePart {
+            part: "\x1b[48;5;0m   \x1b[0m".into(),
+            len: 3,
+            ..Default::default()
+        };
+        std::iter::once(padding)
+            .chain(tabs.iter().map(|tab| LinePart {
                 len: if tab.tab_id == 20 { 12 } else { 4 },
                 target: Some(TabTarget::Tab {
                     id: tab.tab_id,
-                    position,
+                    position: tab.position,
                 }),
                 ..Default::default()
-            })
+            }))
             .collect()
     }
 
-    #[test]
-    fn previews_reordering_in_both_directions_and_cancels_on_release_outside() {
-        let mut mouse = TabMouse::default();
-        let tabs = test_tabs();
-        let order = |mouse: &TabMouse| {
-            mouse
-                .tabs_for_render(&tabs)
-                .into_iter()
-                .map(|tab| tab.tab_id)
-                .collect::<Vec<_>>()
-        };
+    fn pending(mouse: &TabMouse) -> Option<PendingMove> {
+        match mouse.drag.as_ref()?.motion {
+            DragMotion::Moving(pending) => Some(pending),
+            _ => None,
+        }
+    }
 
-        let line = rendered_line(&mouse, &tabs);
-        assert!(!mouse.handle(Mouse::LeftClick(0, 1), &line, &tabs));
-        assert!(!mouse.handle(Mouse::Hold(0, 7), &line, &tabs));
-        assert!(mouse.handle(Mouse::Hold(0, 13), &line, &tabs));
-        assert_eq!(order(&mouse), [20, 10, 30]);
-
-        let line = rendered_line(&mouse, &tabs);
-        assert!(!mouse.handle(Mouse::Hold(0, 13), &line, &tabs));
-        assert!(mouse.handle(Mouse::Hold(0, 18), &line, &tabs));
-        assert_eq!(order(&mouse), [20, 30, 10]);
-
-        let line = rendered_line(&mouse, &tabs);
-        assert!(mouse.handle(Mouse::Hold(0, 14), &line, &tabs));
-        assert_eq!(order(&mouse), [20, 10, 30]);
-        let line = rendered_line(&mouse, &tabs);
-        assert!(mouse.handle(Mouse::Release(1, 14), &line, &tabs));
-        assert_eq!(order(&mouse), [10, 20, 30]);
+    fn complete(mouse: &mut TabMouse, pending: PendingMove, tabs: &[TabInfo]) -> bool {
+        mouse.action_completed(
+            Action::MoveTabToPosition {
+                id: pending.tab_id as u64,
+                position: pending.target_position as u64,
+            },
+            BTreeMap::from([(
+                TAB_DRAG_CONTEXT_KEY.to_owned(),
+                pending.request_id.to_string(),
+            )]),
+            tabs,
+        )
     }
 
     #[test]
-    fn drop_uses_the_drag_threshold_at_the_final_mouse_position() {
+    fn moves_on_hold_and_waits_for_the_updated_layout_before_moving_again() {
         let mut mouse = TabMouse::default();
-        let tabs = test_tabs();
-        let line = rendered_line(&mouse, &tabs);
-        let source = target_at(&line, 1).unwrap();
-        mouse.handle(Mouse::LeftClick(0, 1), &line, &tabs);
-        assert_eq!(drop_action_at(&line, 7, source, None, &tabs), None);
-
-        assert!(mouse.handle(Mouse::Hold(0, 13), &line, &tabs));
-        let line = rendered_line(&mouse, &tabs);
-        let preview = mouse.preview_position;
+        let initial_tabs = tabs(&[10, 20, 30]);
+        let initial_line = mouse.layout(24, &initial_tabs, |_, _| line(&initial_tabs));
+        mouse.handle(Mouse::LeftClick(0, 4), &initial_line, &initial_tabs, 3);
+        assert!(!mouse.handle(Mouse::Hold(0, 14), &initial_line, &initial_tabs, 3));
         assert_eq!(
-            drop_action_at(&line, 13, source, preview, &tabs),
-            Some(DropAction::Move {
-                id: 10,
-                position: 1
-            })
-        );
-        assert_eq!(
-            drop_action_at(&line, 18, source, preview, &tabs),
-            Some(DropAction::Move {
-                id: 10,
-                position: 2
-            })
-        );
-    }
-
-    #[test]
-    fn drag_preview_keeps_the_visible_slots_and_overflow_marker() {
-        let mut mouse = TabMouse::default();
-        mouse.set_width(20);
-        let tabs = test_tabs();
-        let mut line = rendered_line(&mouse, &tabs);
-        line[2].target = Some(TabTarget::Overflow(2));
-
-        mouse.handle(Mouse::LeftClick(0, 1), &line, &tabs);
-        assert!(mouse.handle(Mouse::Hold(0, 13), &line, &tabs));
-        let mut preview_tabs = rendered_line(&mouse, &tabs);
-        assert!(mouse.update_preview_line(&mut line, &mut preview_tabs));
-        assert_eq!(
-            line[0].target,
+            mouse.hovered,
             Some(TabTarget::Tab {
-                id: 20,
+                id: 10,
                 position: 0
             })
         );
-        assert_eq!(
-            line[1].target,
-            Some(TabTarget::Tab {
-                id: 10,
-                position: 1
-            })
+        assert!(pending(&mouse).is_none());
+        assert!(!mouse.handle(Mouse::Hold(0, 15), &initial_line, &initial_tabs, 3));
+        let first_move = pending(&mouse).unwrap();
+        assert_eq!(first_move.target_position, 1);
+        mouse.handle(Mouse::Hold(0, 21), &initial_line, &initial_tabs, 3);
+        assert_eq!(pending(&mouse), Some(first_move));
+
+        let updated_tabs = tabs(&[20, 10, 30]);
+        assert!(mouse.tabs_updated(&updated_tabs));
+        mouse.handle(Mouse::Hold(0, 21), &initial_line, &updated_tabs, 3);
+        assert!(pending(&mouse).is_none());
+
+        let updated_line = mouse.layout(24, &updated_tabs, |_, _| line(&updated_tabs));
+        mouse.handle(Mouse::Hold(0, 15), &updated_line, &updated_tabs, 3);
+        assert!(pending(&mouse).is_none());
+        mouse.handle(Mouse::Hold(0, 21), &updated_line, &updated_tabs, 3);
+        assert_eq!(pending(&mouse).unwrap().target_position, 2);
+    }
+
+    #[test]
+    fn release_before_tab_update_focuses_the_dragged_id_when_the_move_completes() {
+        let mut mouse = TabMouse::default();
+        let initial_tabs = tabs(&[10, 20, 30]);
+        let line = mouse.layout(24, &initial_tabs, |_, _| line(&initial_tabs));
+        mouse.handle(Mouse::LeftClick(0, 4), &line, &initial_tabs, 3);
+        mouse.handle(Mouse::Hold(0, 15), &line, &initial_tabs, 3);
+        let first_move = pending(&mouse).unwrap();
+        mouse.handle(Mouse::Release(1, 1), &line, &initial_tabs, 3);
+        assert!(mouse.drag.is_none());
+        assert_eq!(mouse.focus_when_settled, Some(first_move));
+        assert!(FOCUS_COMMANDS.take().is_empty());
+        assert!(!complete(&mut mouse, first_move, &initial_tabs));
+        assert!(mouse.focus_when_settled.is_none());
+        let commands = FOCUS_COMMANDS.take();
+        assert!(
+            matches!(commands.as_slice(), [PluginCommand::SwitchTabToId(10)]),
+            "{commands:?}"
         );
-        assert_eq!(line[2].target, Some(TabTarget::Overflow(2)));
+        assert!(!mouse.tabs_updated(&tabs(&[20, 10, 30])));
+        assert!(FOCUS_COMMANDS.take().is_empty());
     }
 
     #[test]
-    fn leaving_the_tab_area_hides_the_preview_until_the_pointer_reenters() {
+    fn a_new_drag_ignores_an_old_request_for_the_same_move() {
         let mut mouse = TabMouse::default();
-        let tabs = test_tabs();
-        let mut line = rendered_line(&mouse, &tabs);
-        line[2].target = Some(TabTarget::Overflow(2));
+        let tabs = tabs(&[10, 20, 30]);
+        let line = mouse.layout(24, &tabs, |_, _| line(&tabs));
+        mouse.handle(Mouse::LeftClick(0, 4), &line, &tabs, 3);
+        mouse.handle(Mouse::Hold(0, 15), &line, &tabs, 3);
+        let old = pending(&mouse).unwrap();
+        mouse.handle(Mouse::Release(0, 15), &line, &tabs, 3);
+        mouse.handle(Mouse::LeftClick(0, 4), &line, &tabs, 3);
+        mouse.handle(Mouse::Hold(0, 15), &line, &tabs, 3);
+        let new = pending(&mouse).unwrap();
 
-        mouse.handle(Mouse::LeftClick(0, 1), &line, &tabs);
-        assert!(mouse.handle(Mouse::Hold(0, 13), &line, &tabs));
-        assert!(mouse.handle(Mouse::Hold(0, 17), &line, &tabs));
-        assert_eq!(mouse.preview_position, None);
-        assert!(mouse.handle(Mouse::Hold(0, 13), &line, &tabs));
-        assert!(mouse.handle(Mouse::Hold(0, 21), &line, &tabs));
-        assert_eq!(mouse.preview_position, None);
-        assert!(!mouse.handle(Mouse::Release(0, 21), &line, &tabs));
-        assert!(mouse.pressed.is_none());
+        assert_ne!(old.request_id, new.request_id);
+        assert!(mouse.focus_when_settled.is_none());
+        assert!(!complete(&mut mouse, old, &tabs));
+        assert_eq!(pending(&mouse), Some(new));
+        assert!(complete(&mut mouse, new, &tabs));
+        assert!(pending(&mouse).is_none());
     }
 
     #[test]
-    fn resizing_cancels_a_drag_and_its_preview() {
+    fn leaving_the_bar_clears_hover_before_a_resize() {
         let mut mouse = TabMouse::default();
-        mouse.set_width(20);
-        let tabs = test_tabs();
-        let line = rendered_line(&mouse, &tabs);
-        mouse.handle(Mouse::LeftClick(0, 1), &line, &tabs);
-        assert!(mouse.handle(Mouse::Hold(0, 13), &line, &tabs));
+        let narrow_tabs = tabs(&[10]);
+        let narrow_line = mouse.layout(8, &narrow_tabs, |_, _| line(&narrow_tabs));
+        assert!(mouse.handle(Mouse::Hover(0, 4), &narrow_line, &narrow_tabs, 1));
+        assert!(mouse.handle(Mouse::Hover(0, 8), &narrow_line, &narrow_tabs, 1));
+        assert_eq!(mouse.hover_col, None);
 
-        mouse.set_width(20);
-        assert_eq!(mouse.preview_position, Some(1));
-        mouse.set_width(30);
-        assert_eq!(mouse.preview_position, None);
-        assert!(!mouse.handle(Mouse::Release(0, 13), &line, &tabs));
+        let wide_tabs = tabs(&[10, 20, 30]);
+        let wide_line = mouse.layout(24, &wide_tabs, |_, _| line(&wide_tabs));
+        assert_eq!(mouse.hovered, None);
+        assert!(!mouse.handle(Mouse::Hover(0, 21), &wide_line, &wide_tabs, 3));
+        assert_eq!(mouse.hovered, None);
+    }
+
+    #[test]
+    fn centered_padding_and_overflow_are_not_drag_targets() {
+        let tabs = tabs(&[10, 20, 30]);
+        let mut line = line(&tabs);
+        line[3].target = Some(TabTarget::Overflow(2));
+        assert_eq!(drag_target_at(&line, 1, 10), None);
+        assert_eq!(drag_target_at(&line, 20, 10), None);
+        assert_eq!(drag_target_at(&line, 4, 20), Some(0));
+        assert_eq!(click_target(&line, 1), ClickTarget::Empty);
+        assert_eq!(click_target(&line, 20), ClickTarget::Tab { position: 2 });
     }
 }

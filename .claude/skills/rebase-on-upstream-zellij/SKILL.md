@@ -1,41 +1,28 @@
 ---
 name: rebase-on-upstream-zellij
-description: Rebase this fork's tab-bar and compact-bar plugins onto a newer zellij upstream release. Use when the user asks to "rebase on upstream", "update to zellij vX.Y.Z", "bump zellij version", "pull in latest zellij", or any equivalent. The fork extracts default-plugins from zellij-org/zellij and adds two orthogonal customizations (show_tab_indices + permissions handshake); this skill walks through snapshot-and-reapply, verification, tagging, and release.
+description: Rebase this fork's tab-bar and compact-bar plugins onto a new upstream Zellij release. Use for upstream rebases and Zellij version upgrades.
 ---
 
 # Rebase on upstream zellij
 
-## Strategy: snapshot + reapply, not bump-deps
+## Upstream sources
 
 Do not just bump `zellij-tile` versions. Upstream patch releases routinely change `default-plugins/*/src/*.rs` (new fields in `Action::*` variants needing `..` in `matches!`, new `EventType`/`KeybindsVec` items). A pure deps bump compile-fails or silently misses fixes.
 
-1. Snapshot upstream `default-plugins/{tab-bar,compact-bar}` at the new tag, overwriting local sources and `Cargo.toml`s.
-2. Reapply the fork's customizations on top as separate, named commits.
-3. Verify final `diff -ruN <upstream-new>/.../src <plugin>/src` contains only the fork's customizations and nothing else.
+At v0.46.1 upstream bundles both bars under `default-plugins/bars/src/`. Compare `tab_bar/`, `compact_bar/`, and their shared modules against the fork's two binaries and `shared/`. Older tags keep each bar under `default-plugins/<plugin>/src/`.
 
-This pulls in upstream fixes for free and keeps the squash commit minimal.
+## Fork behavior to preserve
 
-## The two fork customizations
-
-Both apply to **both** plugins. The squash commit on `main` (e.g. `b69aaff`) is the source of truth — read its diff to see exactly what to reapply.
-
-1. **`show_tab_indices`** — bool config option that renders `<1>`, `<2>` prefixes on tab labels. Touches `State` + parse in load/init + render loop in `main.rs`, and `render_tab`/`tab_style` signature + an `index_color` + `tab_parts: Vec<ANSIString>` builder in `tab.rs`.
-2. **Permissions handshake** — `request_permission(&[ReadApplicationState, ChangeApplicationState])` instead of `set_selectable(false)` at startup, plus `EventType::PermissionRequestResult` subscription and `Granted`/`Denied` branches in `update()`. compact-bar splits `setup_subscriptions` by `is_tooltip` and adds a `resubscribe_events` helper.
-
-**Critical merge point:** the post-`Granted` re-subscribe must include `EventType::InitialKeybinds`. This is the only place a fork patch and an upstream change overlap; everywhere else they're independent. Missing this silently breaks keybinds in Locked mode at cold start.
+1. Both plugins read `show_tab_indices` and pass it to `shared/tab.rs`. Keep the optional one-based number in the rendered width and center the visible tabs through `shared/bar_line.rs`. Check mouse hit testing against those rendered columns in `shared/tab_mouse.rs`.
+2. Each bar's `main.rs` requests `ReadApplicationState`, `ChangeApplicationState`, and `RunActionsAsUser`. Keep the bar selectable for the prompt. On grant it calls `set_selectable(false)` and `subscribe(BAR_EVENTS)`. Keep `InitialKeybinds` in that list for Locked-mode cold starts. The compact tooltip has its own subscriptions.
 
 ## Workflow
 
 1. `git checkout -b rebase-<new_tag>` from clean main.
-2. Run `scripts/three_way_diff.sh <old_tag> <new_tag>` to clone both upstream tags into `/tmp/zellij-rebase-<new_tag>/` and pre-compute fork/upstream patches. Read `upstream-*.patch` to see what's new upstream.
+2. In an upstream checkout, run `git diff <old_tag> <new_tag> -- default-plugins/bars default-plugins/tab-bar default-plugins/compact-bar`. If both tags use separate plugin directories, `scripts/three_way_diff.sh <old_tag> <new_tag>` also generates per-plugin patches.
 3. Verify `zellij-tile <new>` is on crates.io (`curl -s https://crates.io/api/v1/crates/zellij-tile | jq '.versions[0:5][].num'`). If not, fall back to a git dep on the tag.
-4. Make one commit per logical change: snapshot upstream src+Cargo.toml; restore fork Cargo.toml metadata + crates.io deps; reapply show_tab_indices to tab-bar; reapply permissions handshake to tab-bar; same two for compact-bar. `cargo check --target wasm32-wasip1` after each.
-5. After all reapplies, sanity-check:
-   ```
-   diff -ruN /tmp/zellij-rebase-<new_tag>/<new_tag>/default-plugins/tab-bar/src tab-bar/src
-   diff -ruN /tmp/zellij-rebase-<new_tag>/<new_tag>/default-plugins/compact-bar/src compact-bar/src
-   ```
-   Output must equal exactly the fork's customizations. Stylistic drift in `compact-bar/src/tab.rs` (operand order, multi-line vs one-line call) is a common offender — match the previous fork tip byte-for-byte to keep the squash diff minimal.
+4. Apply upstream changes to their corresponding local modules and keep both plugin manifests pointed at the selected SDK. Run `cargo check --target wasm32-wasip1` after each logical change.
+5. Compare the resulting behavior with the target release. Use the host tests and fresh-session checks in the repository's `AGENTS.md` to verify numbering, centering, mouse actions, and permission handling in both bars.
 6. `cargo build --release` produces `target/wasm32-wasip1/release/{tab-bar,compact-bar}.wasm`. Zero warnings.
 
 ## Finalize
