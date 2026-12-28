@@ -49,7 +49,9 @@ Focus the permission prompt in the bar and press `y`. With the default keybindin
 
 Hold the left mouse button and drag a tab to change the session's tab order while dragging. The numbers follow the new order. Releasing focuses the dragged tab and keeps the order, including when the pointer leaves the bar.
 
-Click a tab to switch to it, or use the mouse wheel to switch between tabs. Right-click a tab or empty space to open Zellij's tab or bar menu. Double-click the active tab to rename it or double-click empty space to create a tab. The standard bar also has a `+` button for creating a tab.
+Click a tab to switch to it. On either bar, scroll up to switch to the tab on the left or down to switch to the tab on the right. Scrolling stops at the first and last tabs.
+
+Right-click a tab or empty space to open Zellij's tab or bar menu. Double-click the active tab to rename it or double-click empty space to create a tab. The standard bar also has a `+` button for creating a tab.
 
 Click the session indicator to open Zellij's session panel. In the compact bar, clicking the mode label returns to the configured base mode.
 

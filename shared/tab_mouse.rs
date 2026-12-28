@@ -2,7 +2,7 @@ use std::cmp::{max, min};
 use std::collections::BTreeMap;
 
 #[cfg(test)]
-use tests::write_focus_command;
+use tests::{switch_tab_to, write_focus_command};
 use zellij_tile::prelude::actions::Action;
 use zellij_tile::prelude::plugin_api::plugin_command::ProtobufPluginCommand;
 use zellij_tile::prelude::*;
@@ -212,11 +212,11 @@ impl TabMouse {
                 false
             },
             Mouse::ScrollUp(_) => {
-                switch_tab_to(min(active_tab_number + 1, tabs.len()) as u32);
+                switch_tab_to(max(active_tab_number.saturating_sub(1), 1) as u32);
                 false
             },
             Mouse::ScrollDown(_) => {
-                switch_tab_to(max(active_tab_number.saturating_sub(1), 1) as u32);
+                switch_tab_to(min(active_tab_number + 1, tabs.len()) as u32);
                 false
             },
             _ => false,
@@ -421,6 +421,11 @@ mod tests {
         static FOCUS_COMMANDS: RefCell<Vec<PluginCommand>> = const { RefCell::new(Vec::new()) };
     }
 
+    pub(super) fn switch_tab_to(number: u32) {
+        FOCUS_COMMANDS
+            .with_borrow_mut(|commands| commands.push(PluginCommand::SwitchTabTo(number)));
+    }
+
     pub(super) fn write_focus_command(bytes: &[u8]) {
         let command = ProtobufPluginCommand::decode(bytes)
             .unwrap()
@@ -478,6 +483,25 @@ mod tests {
             )]),
             tabs,
         )
+    }
+
+    #[test]
+    fn wheel_switches_left_on_up_and_right_on_down_without_wrapping() {
+        let mut mouse = TabMouse::default();
+        let tabs = tabs(&[10, 30, 20]);
+        for (event, active, expected) in [
+            (Mouse::ScrollUp(1), 2, 1),
+            (Mouse::ScrollDown(1), 2, 3),
+            (Mouse::ScrollUp(1), 1, 1),
+            (Mouse::ScrollDown(1), 3, 3),
+        ] {
+            mouse.handle(event, &[], &tabs, active);
+            let commands = FOCUS_COMMANDS.take();
+            assert!(
+                matches!(commands.as_slice(), [PluginCommand::SwitchTabTo(n)] if *n == expected),
+                "expected tab {expected}, got {commands:?}"
+            );
+        }
     }
 
     #[test]
